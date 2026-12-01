@@ -8,6 +8,7 @@ job finishes. A relay scheduled onto that loop stops answering, so every
 
 import asyncio
 import json
+import logging
 import threading
 from types import SimpleNamespace
 from typing import Any
@@ -36,7 +37,9 @@ def _app_manager() -> SimpleNamespace:
     return SimpleNamespace(current_app=None, is_app_running=lambda: False)
 
 
-def _call(backend: _Backend, method: str) -> dict[str, Any]:
+def _call(
+    backend: _Backend, method: str, params: dict[str, Any] | None = None
+) -> dict[str, Any]:
     """Send one frame the way the media thread does, and wait for the reply."""
     answered = threading.Event()
     replies: list[dict[str, Any]] = []
@@ -45,7 +48,9 @@ def _call(backend: _Backend, method: str) -> dict[str, Any]:
         replies.append(response)
         answered.set()
 
-    frame = json.dumps({"jsonrpc": "2.0", "id": "1", "method": method, "params": {}})
+    frame = json.dumps(
+        {"jsonrpc": "2.0", "id": "1", "method": method, "params": params or {}}
+    )
     threading.Thread(target=lambda: backend.handler(frame, reply)).start()
     assert answered.wait(timeout=5), f"{method} was never answered"
     return replies[0]
@@ -91,3 +96,44 @@ async def test_a_closed_loop_is_refused_instead_of_dropped() -> None:
 
     assert response["error"]["data"]["reason"] == "relay_unavailable"
     assert response["id"] == "1"
+
+
+def _daemon_on_a_closed_loop() -> tuple[Daemon, _Backend]:
+    """Wire a relay whose loop is already closed, as during shutdown."""
+    daemon = Daemon(no_media=True)
+    doomed = asyncio.new_event_loop()
+    doomed.close()
+    daemon.set_rpc_loop(doomed)
+    backend = _Backend()
+    daemon._setup_jsonrpc_relay(backend, _app_manager())
+    return daemon, backend
+
+
+@pytest.mark.asyncio
+async def test_a_refused_frame_is_logged_by_method_not_by_content(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The log names what was refused without copying the frame's params."""
+    _, backend = _daemon_on_a_closed_loop()
+    token = "sk-test-not-a-real-key-0123456789"
+
+    with caplog.at_level(logging.ERROR, logger="reachy_mini.daemon.daemon"):
+        await asyncio.to_thread(_call, backend, "apps.status", {"token": token})
+
+    assert "apps.status" in caplog.text
+    assert token not in caplog.text
+    assert "params" not in caplog.text
+
+
+def test_a_refused_frame_that_does_not_parse_is_logged_by_length(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An unparseable frame leaves its size in the log, and nothing else of it."""
+    _, backend = _daemon_on_a_closed_loop()
+    frame = "not json, but still carrying sk-test-not-a-real-key-0123456789"
+
+    with caplog.at_level(logging.ERROR, logger="reachy_mini.daemon.daemon"):
+        backend.handler(frame, lambda response: None)
+
+    assert "sk-test" not in caplog.text
+    assert f"{len(frame)} characters" in caplog.text
