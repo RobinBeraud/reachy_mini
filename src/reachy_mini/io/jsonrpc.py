@@ -173,6 +173,23 @@ def looks_like_jsonrpc(obj: Any) -> bool:
     return isinstance(obj, dict) and obj.get("jsonrpc") == JSONRPC_VERSION
 
 
+def _describe(exc: ValidationError) -> str:
+    """Say where a frame is wrong and why, without quoting the frame.
+
+    ``str(exc)`` carries ``input_value=...`` for every error, and for a JSON
+    syntax error that is the raw text itself. The message goes back to the
+    caller, and callers log the errors they get, so a token passed in
+    ``params`` would end up in those logs. Location, message and error type are
+    enough to fix the caller.
+    """
+    errors = exc.errors(include_url=False, include_context=False, include_input=False)
+    return "; ".join(
+        f"{'.'.join(str(part) for part in err['loc']) or 'frame'}: "
+        f"{err['msg']} ({err['type']})"
+        for err in errors
+    )
+
+
 def _error_from_validation(exc: ValidationError, what: str) -> JsonRpcError:
     """Map a pydantic error to the right JSON-RPC error.
 
@@ -183,10 +200,12 @@ def _error_from_validation(exc: ValidationError, what: str) -> JsonRpcError:
     """
     if any(err.get("type") == "json_invalid" for err in exc.errors()):
         return JsonRpcError(
-            f"parse error: {exc}", reason="parse_error", code=PARSE_ERROR
+            f"parse error: {_describe(exc)}", reason="parse_error", code=PARSE_ERROR
         )
     return JsonRpcError(
-        f"invalid {what}: {exc}", reason="invalid_request", code=INVALID_REQUEST
+        f"invalid {what}: {_describe(exc)}",
+        reason="invalid_request",
+        code=INVALID_REQUEST,
     )
 
 

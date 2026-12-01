@@ -18,6 +18,8 @@ import pytest
 from reachy_mini.daemon import jsonrpc_relay
 from reachy_mini.daemon.jsonrpc_relay import JsonRpcRelay
 from reachy_mini.io.jsonrpc import (
+    INVALID_REQUEST,
+    PARSE_ERROR,
     JsonRpcError,
     RpcErrorResponse,
     RpcRequest,
@@ -95,6 +97,50 @@ def test_parse_inbound_rejects_malformed() -> None:
         parse_inbound("not json at all")
     with pytest.raises(JsonRpcError):
         parse_inbound('{"jsonrpc":"2.0"}')  # neither result/error nor method
+
+
+# A value a caller would not want to see again in an error or a log.
+_SECRET = "sk-test-not-a-real-key-0123456789abcdefghijklmnopqrstuvwxyz"
+
+
+def _assert_not_quoted(message: str) -> None:
+    assert "sk-test" not in message
+    assert "uvwxyz" not in message
+    assert "input_value" not in message
+
+
+def test_a_wrong_shape_is_described_without_quoting_the_frame() -> None:
+    """The error says where the frame is wrong, not what was in it."""
+    frame = {"jsonrpc": "2.0", "id": "1", "method": "x", "params": _SECRET}
+
+    with pytest.raises(JsonRpcError) as from_dict:
+        parse_request(frame)
+    with pytest.raises(JsonRpcError) as from_text:
+        parse_request(json.dumps(frame))
+    with pytest.raises(JsonRpcError) as inbound:
+        parse_inbound(frame)
+
+    for caught in (from_dict, from_text, inbound):
+        _assert_not_quoted(caught.value.message)
+        assert "params" in caught.value.message
+        assert caught.value.code == INVALID_REQUEST
+        assert caught.value.reason == "invalid_request"
+
+
+def test_a_json_syntax_error_is_described_without_quoting_the_frame() -> None:
+    """pydantic quotes the whole raw text for a syntax error; the reply must not."""
+    cut_short = '{"jsonrpc":"2.0","id":"1","method":"x","params":{"token":"' + _SECRET
+
+    with pytest.raises(JsonRpcError) as request:
+        parse_request(cut_short)
+    with pytest.raises(JsonRpcError) as inbound:
+        parse_inbound(cut_short)
+
+    for caught in (request, inbound):
+        _assert_not_quoted(caught.value.message)
+        assert caught.value.message.startswith("parse error: ")
+        assert caught.value.code == PARSE_ERROR
+        assert caught.value.reason == "parse_error"
 
 
 # ------------------------------------------------------------------ fakes
